@@ -13,6 +13,7 @@ using System.IO;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.ServiceProcess;
 using System.Text;
 using Microsoft.Win32;
@@ -52,6 +53,124 @@ namespace HardeningKittyUI
             Split(path, out hive, out sub);
             using (RegistryKey root = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64))
                 return root.CreateSubKey(sub);
+        }
+
+        // Geschützte Richtlinienschlüssel: Manche Schlüssel unter HKLM\SOFTWARE\Policies legt Windows selbst an, mit Besitzer
+        // SYSTEM, ohne Vererbung und nur mit Leserecht für Administratoren (z. B. Printers\DriverRanking ab 24H2). Der
+        // Gruppenrichtliniendienst schreibt dort als SYSTEM; HardeningKitty als Administrator scheitert mit „Requested registry
+        // access is not allowed“. Solche Schlüssel öffnen wir – nur unter HKLM\SOFTWARE\Policies – mit dem Wiederherstellungsrecht
+        // (SeRestorePrivilege, wie Sicherungsprogramme). Besitzer und Rechte des Schlüssels bleiben dabei unverändert.
+        const string PoliciesPrefix = @"SOFTWARE\Policies\";
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        static extern int RegCreateKeyEx(IntPtr hKey, string subKey, int reserved, string cls, int options, int samDesired,
+                                         IntPtr security, out IntPtr result, out int disposition);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool LookupPrivilegeValue(string system, string name, out long luid);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct TokenPrivilege { public int Count; public long Luid; public int Attributes; }
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TokenPrivilege state, int length, IntPtr previous, IntPtr returnLength);
+
+        [DllImport("kernel32.dll")]
+        static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr h);
+
+        static bool privilegesEnabled;
+
+        static void EnablePrivilege(IntPtr token, string name)
+        {
+            var tp = new TokenPrivilege { Count = 1, Attributes = 2 };   // SE_PRIVILEGE_ENABLED
+            if (!LookupPrivilegeValue(null, name, out tp.Luid)) throw new Win32Exception();
+            if (!AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+            int err = Marshal.GetLastWin32Error();
+            if (err != 0) throw new Win32Exception(err, name + " " + Lang.T("ist nicht verfügbar", "is not available"));   // 1300 = nicht im Token
+        }
+
+        static void EnableBackupRestore()
+        {
+            if (privilegesEnabled) return;
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), 0x0028, out token)) throw new Win32Exception();   // ADJUST_PRIVILEGES | QUERY
+            try
+            {
+                EnablePrivilege(token, "SeRestorePrivilege");
+                EnablePrivilege(token, "SeBackupPrivilege");
+            }
+            finally { CloseHandle(token); }
+            privilegesEnabled = true;
+            Log.Write("  Wiederherstellungsrecht (SeRestorePrivilege) für geschützte Richtlinienschlüssel aktiviert");
+        }
+
+        static bool IsPoliciesKey(RegistryHive hive, string sub)
+        {
+            return hive == RegistryHive.LocalMachine && (sub + "\\").StartsWith(PoliciesPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Schlüssel existiert, ist aber für uns nicht beschreibbar (unabhängig vom Ort)
+        public static bool IsWriteProtected(string path)
+        {
+            try
+            {
+                using (RegistryKey k = Open(path, false)) if (k == null) return false;
+                using (Open(path, true)) return false;
+            }
+            catch (SecurityException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+
+        // Geschützt UND unter HKLM\SOFTWARE\Policies – nur dort schreiben wir mit dem Wiederherstellungsrecht
+        public static bool IsProtectedPolicyKey(string path)
+        {
+            RegistryHive hive; string sub;
+            Split(path, out hive, out sub);
+            return IsPoliciesKey(hive, sub) && IsWriteProtected(path);
+        }
+
+        static RegistryKey OpenPrivileged(RegistryHive hive, string sub)
+        {
+            EnableBackupRestore();
+            IntPtr h; int disposition;
+            // REG_OPTION_BACKUP_RESTORE (4): Zugriff über die Rechte Sichern/Wiederherstellen statt über die ACL
+            int rc = RegCreateKeyEx(new IntPtr(unchecked((int)0x80000002)), sub, 0, null, 4, 0x2001F | 0x0100, IntPtr.Zero, out h, out disposition);
+            if (rc != 0) throw new Win32Exception(rc);
+            Log.Write("  geschützter Richtlinienschlüssel mit Wiederherstellungsrecht geöffnet: HKLM\\" + sub + (disposition == 1 ? " (neu angelegt)" : ""));
+            return RegistryKey.FromHandle(new Microsoft.Win32.SafeHandles.SafeRegistryHandle(h, true), RegistryView.Registry64);
+        }
+
+        // Wie Create, bei geschützten Richtlinienschlüsseln mit dem Wiederherstellungsrecht
+        public static RegistryKey CreateWritable(string path)
+        {
+            RegistryHive hive; string sub;
+            Split(path, out hive, out sub);
+            try { return Create(path); }
+            catch (Exception ex)
+            {
+                if (!(ex is SecurityException || ex is UnauthorizedAccessException) || !IsPoliciesKey(hive, sub)) throw;
+                return OpenPrivileged(hive, sub);
+            }
+        }
+
+        // Wie Open(path, true): null, wenn der Schlüssel fehlt; bei geschützten Richtlinienschlüsseln mit dem Wiederherstellungsrecht
+        public static RegistryKey OpenWritable(string path)
+        {
+            RegistryHive hive; string sub;
+            Split(path, out hive, out sub);
+            try { return Open(path, true); }
+            catch (Exception ex)
+            {
+                if (!(ex is SecurityException || ex is UnauthorizedAccessException) || !IsPoliciesKey(hive, sub)) throw;
+                using (RegistryKey k = Open(path, false)) if (k == null) return null;
+                return OpenPrivileged(hive, sub);
+            }
         }
 
         public static void DeleteKeyIfEmpty(string path)
@@ -214,10 +333,10 @@ namespace HardeningKittyUI
                     if (p[3] == "1")
                     {
                         var kind = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), p[4]);
-                        using (RegistryKey k = RegistryPfad.Create(p[1])) k.SetValue(p[2], RegistryPfad.Decode(kind, p[5]), kind);
+                        using (RegistryKey k = RegistryPfad.CreateWritable(p[1])) k.SetValue(p[2], RegistryPfad.Decode(kind, p[5]), kind);
                     }
                     else
-                        using (RegistryKey k = RegistryPfad.Open(p[1], true))
+                        using (RegistryKey k = RegistryPfad.OpenWritable(p[1]))
                             if (k != null) k.DeleteValue(p[2], false);
                     regOk++;
                 }
@@ -229,7 +348,7 @@ namespace HardeningKittyUI
                 var keep = new HashSet<string>(entries.Where(e => e[0] == "VAL" && e[1] == p[1]).Select(e => e[2]), StringComparer.OrdinalIgnoreCase);
                 try
                 {
-                    using (RegistryKey k = RegistryPfad.Open(p[1], true))
+                    using (RegistryKey k = RegistryPfad.OpenWritable(p[1]))
                         if (k != null)
                             foreach (string n in k.GetValueNames().Where(n => !keep.Contains(n))) { k.DeleteValue(n, false); regOk++; }
                 }
@@ -547,7 +666,7 @@ namespace HardeningKittyUI
         public void Apply()
         {
             if (Kind == "REG")
-                using (RegistryKey k = RegistryPfad.Create(Path)) k.SetValue(Name, Value, RegistryValueKind.DWord);
+                using (RegistryKey k = RegistryPfad.CreateWritable(Path)) k.SetValue(Name, Value, RegistryValueKind.DWord);
             else if (Kind == "SVC") Dienste.Disable(Name);
             else Aufgaben.SetEnabled(Path, false);
             Log.Write("  gesetzt: " + Describe());

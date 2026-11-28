@@ -258,6 +258,14 @@ namespace HardeningKittyUI
             return "Windows " + (Build >= 22000 ? "11" : "10") + " " + Edition + " " + DisplayVersion + " (Build " + Build + ")";
         }
 
+        // Client-Baseline einer anderen Windows-Version (z. B. 25H2 auf 26H2, solange HardeningKitty keine eigene Liste hat)
+        public static bool IsVersionFallback(FindingList l)
+        {
+            if (l == null || IsServer || DisplayVersion == "") return false;
+            string prefix = "msft_security_baseline_windows_" + (Build >= 22000 ? "11" : "10") + "_";
+            return l.Key.StartsWith(prefix) && l.Key != prefix + DisplayVersion.ToLowerInvariant();
+        }
+
         // Passende Prüfliste: Microsoft Security Baseline für diese Version, sonst die neueste der Produktreihe
         public static FindingList Recommend(List<FindingList> lists)
         {

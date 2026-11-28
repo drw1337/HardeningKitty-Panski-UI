@@ -27,8 +27,8 @@ using MeynTools;
 [assembly: AssemblyCompany("Maximilian Meyn")]
 [assembly: AssemblyProduct("HardeningKitty Panski UI")]
 [assembly: AssemblyCopyright("© 2026 Maximilian Meyn")]
-[assembly: AssemblyVersion("3.2.3.0")]
-[assembly: AssemblyFileVersion("3.2.3.0")]
+[assembly: AssemblyVersion("3.2.4.0")]
+[assembly: AssemblyFileVersion("3.2.4.0")]
 
 namespace HardeningKittyUI
 {
@@ -401,8 +401,11 @@ namespace HardeningKittyUI
             if (l == null) { lblListHint.Text = ""; return; }
             string parts = l.MachineFile != null && l.UserFile != null ? T("Rechner- und Benutzereinstellungen", "computer and user settings")
                          : l.MachineFile != null ? T("nur Rechnereinstellungen", "computer settings only") : T("nur Benutzereinstellungen", "user settings only");
-            lblListHint.Text = (l == recommended ? T("✔ Passend für ", "✔ Suitable for ") : T("Dieser Rechner: ", "This computer: ")) + SystemInfo.Describe() +
-                               T(". Die Liste prüft ", ". The list checks ") + parts + ".";
+            bool fallback = l == recommended && SystemInfo.IsVersionFallback(l);
+            lblListHint.Text = (l == recommended && !fallback ? T("✔ Passend für ", "✔ Suitable for ") : T("Dieser Rechner: ", "This computer: ")) + SystemInfo.Describe() +
+                               (fallback ? T(". HardeningKitty " + (kitty != null ? kitty.Version + " " : "") + "hat noch keine Liste für " + SystemInfo.DisplayVersion + ", daher die neueste vorhandene.",
+                                             ". HardeningKitty " + (kitty != null ? kitty.Version + " " : "") + "has no list for " + SystemInfo.DisplayVersion + " yet, so the newest one is used.")
+                                         : T(". Die Liste prüft ", ". The list checks ") + parts + ".");
             chkUser.Enabled = l.MachineFile != null && l.UserFile != null;
         }
 

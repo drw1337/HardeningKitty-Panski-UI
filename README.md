@@ -41,6 +41,12 @@ The UI does not replace or modify HardeningKitty. It is a front end that calls t
   `Invoke-HardeningKitty -Mode HailMary` (with `-AllowCustomList` from HardeningKitty 0.9.4 on).
   Before that, the UI creates its own backup of the affected settings and, optionally, a restore point.
 - Items that HailMary cannot apply as intended (for example checks with operators such as `!=` or `contains`) are marked *manual*.
+- **Policy keys protected by Windows:** a few keys under `HKLM\SOFTWARE\Policies` are created by Windows itself with owner SYSTEM and
+  read-only access for administrators (for example `Printers\DriverRanking`, Windows 11 24H2 and later). HailMary, running as administrator,
+  fails there with "Requested registry access is not allowed", while the Group Policy service (running as SYSTEM) can write them.
+  For such keys – and only below `HKLM\SOFTWARE\Policies` – the UI sets the recommended value itself, the same way HailMary would,
+  using the backup/restore privilege (`SeRestorePrivilege`). Owner and permissions of the key stay unchanged; the value is part of the
+  backup and can be restored like any other.
 - The **Privacy** groups are a separate addition by this UI and are not part of HardeningKitty.
 
 ## Screenshots

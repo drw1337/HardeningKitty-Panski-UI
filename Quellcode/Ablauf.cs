@@ -152,10 +152,32 @@ namespace HardeningKittyUI
                 CsvTable.WriteRaw(list, items[0].HeaderRaw, items.Select(f => f.Row.Raw));
                 int done = 0;
                 progress(Lang.T("Setze " + items.Count + " Einstellungen …", "Applying " + items.Count + " settings …"));
-                output.AppendLine(Kitty.HailMary(m, list, Path.Combine(bk.Folder, "gesetzt_" + name + ".csv"), line =>
+
+                // Von Windows geschützte Richtlinienschlüssel (Besitzer SYSTEM, Administratoren nur Lesen) setzt HardeningKitty
+                // als Administrator nicht – die setzen wir selbst mit dem Wiederherstellungsrecht, den Rest HardeningKitty
+                var own = items.Where(f => f.Method == "Registry" && IsProtected(f)).ToList();
+                var ownErrors = new Dictionary<Finding, string>();
+                foreach (Finding f in own)
                 {
-                    if (ResultLine.IsMatch(line)) progress(Lang.T("Setze Einstellungen … ", "Applying settings … ") + (++done) + Lang.T(" von ", " of ") + items.Count);
-                }));
+                    try { SetProtectedValue(f); Log.Write("  ID " + f.Id + " " + f.Name + ": geschützter Richtlinienschlüssel, direkt gesetzt"); }
+                    catch (Exception ex) { ownErrors[f] = ex.Message; Log.Write("  FEHLER ID " + f.Id + " (geschützter Schlüssel): " + ex); }
+                    done++;
+                }
+                var viaKitty = items.Where(f => !own.Contains(f)).ToList();
+                if (viaKitty.Count > 0)
+                {
+                    string setList = list;
+                    if (own.Count > 0)
+                    {
+                        setList = Path.Combine(bk.Folder, "setzen_" + name + ".csv");
+                        CsvTable.WriteRaw(setList, items[0].HeaderRaw, viaKitty.Select(f => f.Row.Raw));
+                    }
+                    output.AppendLine(Kitty.HailMary(m, setList, Path.Combine(bk.Folder, "gesetzt_" + name + ".csv"), line =>
+                    {
+                        // Neu angelegte Schlüssel melden zwei Zeilen („key created“ + „value created“) – Zähler begrenzen
+                        if (ResultLine.IsMatch(line)) progress(Lang.T("Setze Einstellungen … ", "Applying settings … ") + Math.Min(++done, items.Count) + Lang.T(" von ", " of ") + items.Count);
+                    }));
+                }
                 progress(Lang.T("Prüfe das Ergebnis …", "Verifying the result …"));
                 string verify = Path.Combine(bk.Folder, "pruefung_" + name + ".csv");
                 output.AppendLine(Kitty.Audit(m, list, verify, false, null));
@@ -171,7 +193,14 @@ namespace HardeningKittyUI
                     else
                     {
                         res.Failed++;
-                        res.Problems.Add(items[i].Name + " (Ist: " + (after[i].Result == "" ? "–" : after[i].Result) + ")");
+                        string reason = "";
+                        string err;
+                        if (ownErrors.TryGetValue(items[i], out err))
+                            reason = Lang.T(", von Windows geschützter Schlüssel: ", ", key protected by Windows: ") + err;
+                        else if (items[i].IsRegistry && IsWriteProtectedSafe(items[i]))
+                            reason = Lang.T(", Schlüssel von Windows geschützt – nur per Gruppenrichtlinie oder als SYSTEM setzbar",
+                                            ", key protected by Windows – can only be set by group policy or as SYSTEM");
+                        res.Problems.Add(items[i].Name + " (" + Lang.T("Ist", "Current") + ": " + (after[i].Result == "" ? "–" : after[i].Result) + reason + ")");
                     }
                 }
             }
@@ -181,11 +210,54 @@ namespace HardeningKittyUI
                 "einstellungen.txt     Registry-Werte vorher (exakt, inkl. nicht vorhandener Werte)\r\n" +
                 "hk_sicherung_*.csv    übrige Einstellungen vorher (Format von HardeningKitty)\r\n" +
                 "auswahl_*.csv         die gesetzten Punkte\r\n" +
+                "setzen_*.csv          davon über HardeningKitty gesetzt (nur wenn von Windows geschützte Schlüssel direkt gesetzt wurden)\r\n" +
                 "pruefung_*.csv        Prüfung danach\r\n", Encoding.UTF8);
             Haertungsprofil.Add(res.Fixed);
             Log.Write("---- Beheben beendet: " + res.Ok + " erfolgreich, " + res.Failed + " nicht übernommen ----");
             foreach (string p in res.Problems) Log.Write("  nicht übernommen: " + p);
             return res;
+        }
+
+        static bool IsProtected(Finding f)
+        {
+            try { return RegistryPfad.IsProtectedPolicyKey(f.Row["RegistryPath"]); }
+            catch (Exception ex) { Log.Write("  Schutzprüfung " + f.Row["RegistryPath"] + ": " + ex.Message); return false; }
+        }
+
+        static bool IsWriteProtectedSafe(Finding f)
+        {
+            try { return RegistryPfad.IsWriteProtected(f.Row["RegistryPath"]); }
+            catch { return false; }
+        }
+
+        // Ausnahmen wie in HardeningKitty (Invoke-HardeningKitty -Mode HailMary, Methode Registry)
+        static readonly HashSet<string> KittyStringItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "MitigationOptions_FontBocking", "Retention", "AllocateDASD", "ScRemoveOption", "AutoAdminLogon" };
+        static readonly HashSet<string> KittyMultiStringItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "Machine", "EccCurves", "NullSessionPipes", "NullSessionShares" };
+
+        // Setzt den empfohlenen Wert genau so, wie HardeningKitty ihn setzen würde (Typwahl, „-NODATA-“ = Wert entfernen)
+        static void SetProtectedValue(Finding f)
+        {
+            string path = f.Row["RegistryPath"], item = f.Row["RegistryItem"], value = f.Row["RecommendedValue"];
+            if (value == "-NODATA-")
+            {
+                using (Microsoft.Win32.RegistryKey k = RegistryPfad.OpenWritable(path)) if (k != null) k.DeleteValue(item, false);
+                return;
+            }
+            using (Microsoft.Win32.RegistryKey k = RegistryPfad.CreateWritable(path))
+            {
+                ulong number;
+                if (KittyStringItems.Contains(item)) k.SetValue(item, value, Microsoft.Win32.RegistryValueKind.String);
+                else if (KittyMultiStringItems.Contains(item)) k.SetValue(item, value.Split(';'), Microsoft.Win32.RegistryValueKind.MultiString);
+                else if (Regex.IsMatch(value, @"^\d+$"))
+                {
+                    if (!ulong.TryParse(value, out number) || number > uint.MaxValue)
+                        throw new InvalidOperationException(Lang.T("Wert passt nicht in ein DWORD: ", "Value does not fit a DWORD: ") + value);
+                    k.SetValue(item, unchecked((int)(uint)number), Microsoft.Win32.RegistryValueKind.DWord);
+                }
+                else k.SetValue(item, value, Microsoft.Win32.RegistryValueKind.String);
+            }
         }
 
         public static List<string> Restore(KittyModule m, string folder, Action<string> progress)
